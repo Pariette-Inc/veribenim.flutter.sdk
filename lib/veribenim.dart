@@ -13,7 +13,9 @@ export 'src/client.dart'
         DisclosureResponse,
         ConsentCategoryInfo,
         TrackerInfo,
-        defaultApiUrl;
+        defaultApiUrl,
+        defaultUserAgent,
+        sdkVersion;
 export 'src/consent.dart';
 export 'src/prefs_storage.dart' show SharedPreferencesStorage;
 export 'src/signing.dart' show RequestSigner;

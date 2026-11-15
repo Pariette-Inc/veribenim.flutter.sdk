@@ -231,9 +231,17 @@ void main() {
 
       final script = vb.webViewConsentScript();
 
-      expect(script, contains('window.__VERIBENIM_INITIAL_CONSENT__'));
+      expect(script, startsWith('window.__VERIBENIM_INITIAL_CONSENT__ = JSON.parse('));
       expect(script, endsWith('true;'));
-      expect(script, contains('"analytics":true'));
+
+      // Veri iki kez kodlanmış: JS dizgesi → JSON. İkisini de çözüp bak.
+      final literal = script.substring(
+        script.indexOf('JSON.parse(') + 'JSON.parse('.length,
+        script.lastIndexOf('); true;'),
+      );
+      final data = jsonDecode(jsonDecode(literal) as String) as Map<String, dynamic>;
+      expect(data['categories'], {'functional': true, 'analytics': true, 'marketing': true});
+      expect(data['sessionId'], isA<String>());
       // Zorunlu kategori gönderilmez — bundle onu zaten açık sayar.
       expect(script, isNot(contains('strictly_necessary')));
     });

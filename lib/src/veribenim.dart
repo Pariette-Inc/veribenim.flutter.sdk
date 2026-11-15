@@ -4,6 +4,7 @@ import 'dart:math';
 
 import 'client.dart';
 import 'consent.dart';
+import 'prefs_storage.dart';
 import 'storage.dart';
 
 /// Veribenim mobil rıza yöneticisi (Flutter).
@@ -23,11 +24,14 @@ import 'storage.dart';
 /// if (vb.isAllowed(ConsentCategory.analytics)) { /* ölçüm başlat */ }
 /// ```
 class Veribenim {
+  /// [storage] verilmezse `shared_preferences` kullanılır — karar uygulama
+  /// kapanınca da hatırlanır. (Eskiden bellek varsayılandı: kurulumda depo
+  /// unutulursa ziyaretçiye her açılışta yeniden soruluyordu.)
   Veribenim(
     this.config, {
     VeribenimStorage? storage,
     VeribenimApiClient? client,
-  })  : _store = ConsentStore(storage ?? MemoryStorage()),
+  })  : _store = ConsentStore(storage ?? SharedPreferencesStorage()),
         _api = client ?? VeribenimApiClient(config);
 
   final VeribenimConfig config;
@@ -40,6 +44,21 @@ class Veribenim {
   ConsentRecord? _record;
   String? _latestVersion;
   bool _ready = false;
+
+  /// Uçuştaki kuyruk boşaltma. İki eşzamanlı tur aynı kaydı iki kez gönderir
+  /// ve ilkinin sonunda yazdığı kuyruk aradaki yeni kararı SİLERDİ.
+  Future<void>? _flushing;
+  bool _flushAgain = false;
+
+  /// Kuyruk oku-değiştir-yaz adımlarını sıraya koyar. Depo asenkron olduğu
+  /// için iki adım iç içe geçerse biri ötekinin yazdığını ezerdi.
+  Future<void> _queueTail = Future.value();
+
+  Future<T> _withQueue<T>(Future<T> Function() op) {
+    final result = _queueTail.then((_) => op());
+    _queueTail = result.then((_) {}, onError: (_) {});
+    return result;
+  }
 
   /// Rıza her değiştiğinde yayın yapar — Firebase/AppsFlyer köprüsü buraya bağlanır.
   Stream<ConsentPreferences> get changes => _controller.stream;
@@ -117,14 +136,16 @@ class Veribenim {
     await _store.saveRecord(record);
     _controller.add(prefs);
 
-    final queue = await _store.loadQueue()
-      ..add(QueuedConsent(
-        action: action,
-        preferences: prefs,
-        sessionId: id,
-        occurredAt: now,
-      ));
-    await _store.saveQueue(queue);
+    await _withQueue(() async {
+      final queue = await _store.loadQueue()
+        ..add(QueuedConsent(
+          action: action,
+          preferences: prefs,
+          sessionId: id,
+          occurredAt: now,
+        ));
+      await _store.saveQueue(queue);
+    });
 
     await flush();
   }
@@ -150,36 +171,99 @@ class Veribenim {
 
   /// Kuyruğu boşaltmayı dener. Ağ yoksa kayıtlar diskte kalır ve bir sonraki
   /// açılışta yeniden denenir — rıza ispatı (KVKK Md.3) kaybolmaz.
-  Future<void> flush() async {
-    final queue = await _store.loadQueue();
-    if (queue.isEmpty) return;
+  ///
+  /// Aynı anda tek tur çalışır; arada gelen çağrı aynı Future'ı bekler ve
+  /// yeni eklenen kayıt aynı boşaltmada gönderilir.
+  Future<void> flush() {
+    final running = _flushing;
+    if (running != null) {
+      _flushAgain = true;
+      return running;
+    }
 
-    final DeviceSession session;
+    final future = _flushLoop();
+    _flushing = future;
+    return future;
+  }
+
+  Future<void> _flushLoop() async {
+    try {
+      do {
+        _flushAgain = false;
+        await _drainOnce();
+      } while (_flushAgain);
+    } finally {
+      _flushing = null;
+    }
+  }
+
+  /// Tek tur. Kurallar dört SDK'da aynı (README → "Sunucu sözleşmesi"):
+  ///
+  /// - Sıra korunur: geçici hatada DURULUR. Sunucu aynı `session_id` satırını
+  ///   günceller; "geri çek" ile "kabul" yer değiştirirse son durum ters yazılırdı.
+  /// - 403 / 404 → oturum atılır, BİR KEZ yeniden el sıkışılır, aynı kayıt yeniden denenir.
+  /// - 400 / 422 → kalıcı ret; kayıt kuyruğu tıkamasın diye atılır.
+  /// - 402 (kota), 429, 5xx, ağ hatası → kayıt kuyrukta kalır.
+  Future<void> _drainOnce() async {
+    final snapshot = await _store.loadQueue();
+    if (snapshot.isEmpty) return;
+
+    DeviceSession session;
     try {
       session = await _ensureSession();
     } catch (_) {
       return; // ağ yok / modül kapalı — kuyruk bekler
     }
 
-    final remaining = <QueuedConsent>[];
+    var handled = 0;
+    var rehandshaken = false;
 
-    for (final entry in queue) {
-      try {
-        await _api.logConsent(session, entry);
-      } on VeribenimException catch (e) {
-        // 403 → oturum düşmüş veya modül kapanmış. Yeniden el sıkışılsın diye
-        // oturum atılır; kayıt kuyrukta kalır, hiçbir koşulda silinmez.
-        if (e.status == 403) {
-          _session = null;
-          await _store.clearSession();
+    entries:
+    for (final entry in snapshot) {
+      while (true) {
+        int? status;
+        try {
+          await _api.logConsent(session, entry);
+          handled++;
+          continue entries;
+        } on VeribenimException catch (e) {
+          status = e.status;
+        } catch (_) {
+          status = null; // ağ hatası
         }
-        remaining.add(entry);
-      } catch (_) {
-        remaining.add(entry);
+
+        if (status == 400 || status == 422) {
+          handled++;
+          continue entries;
+        }
+
+        if ((status == 403 || status == 404) && !rehandshaken) {
+          rehandshaken = true;
+          await _dropSession();
+          try {
+            session = await _ensureSession();
+          } catch (_) {
+            break entries;
+          }
+          continue; // aynı kaydı yeni oturumla yeniden dene
+        }
+
+        if (status == 403) await _dropSession();
+        break entries;
       }
     }
 
-    await _store.saveQueue(remaining);
+    // Tur sürerken eklenen kayıtlar kuyruğun SONUNDA durur; yalnızca bu turda
+    // işlenen baştaki kayıtlar çıkarılır.
+    await _withQueue(() async {
+      final current = await _store.loadQueue();
+      await _store.saveQueue(current.skip(handled).toList());
+    });
+  }
+
+  Future<void> _dropSession() async {
+    _session = null;
+    await _store.clearSession();
   }
 
   /// Uygulama içi WebView'a enjekte edilecek script.

@@ -5,7 +5,23 @@ import 'package:http/http.dart' as http;
 import 'consent.dart';
 import 'signing.dart';
 
+/// Bugünkü üretim adresi; `VeribenimConfig.apiUrl` ile değiştirilebilir.
 const defaultApiUrl = 'https://live.veribenim.com';
+
+/// Paket sürümü — `user_agent` alanına girer. pubspec.yaml ile aynı tutun.
+const sdkVersion = '1.0.0';
+
+/// Sunucu `app_version` / `os_version` için `max:32` doğrular.
+const _versionMaxLength = 32;
+
+String? _clip(String? v) =>
+    v == null || v.length <= _versionMaxLength ? v : v.substring(0, _versionMaxLength);
+
+/// Dört mobil SDK'da aynı biçim: `VeribenimSDK/<sürüm> (<platform>[ <os>]; <dil>)`.
+/// Sunucudaki `BotDetector` kalıplarından (`okhttp`, `java/`, `bot/` …)
+/// hiçbirini içermemeli — aksi hâlde her mobil rıza bot sayılır.
+String defaultUserAgent(String platform, [String? osVersion]) =>
+    'VeribenimSDK/$sdkVersion (${osVersion == null ? platform : '$platform $osVersion'}; flutter)';
 
 class VeribenimException implements Exception {
   const VeribenimException(this.message, [this.status]);
@@ -24,6 +40,7 @@ class VeribenimConfig {
     this.reconsentDays = 365,
     this.appVersion,
     this.osVersion,
+    this.userAgent,
     this.debug = false,
   });
 
@@ -36,7 +53,13 @@ class VeribenimConfig {
   final int reconsentDays;
   final String? appVersion;
   final String? osVersion;
+
+  /// Rıza kaydının `user_agent` alanı; null ise [defaultUserAgent].
+  /// Sunucu boş değeri bot sayar ve kaydı raporlardan düşürür.
+  final String? userAgent;
   final bool debug;
+
+  String get resolvedUserAgent => userAgent ?? defaultUserAgent(platform, osVersion);
 }
 
 /// Sunucudan gelen kategori beyanı — rıza ekranının metinlerini bu besler.
@@ -117,8 +140,8 @@ class VeribenimApiClient {
     final body = jsonEncode({
       'app_identifier': config.appIdentifier,
       'platform': config.platform,
-      if (config.appVersion != null) 'app_version': config.appVersion,
-      if (config.osVersion != null) 'os_version': config.osVersion,
+      if (config.appVersion != null) 'app_version': _clip(config.appVersion),
+      if (config.osVersion != null) 'os_version': _clip(config.osVersion),
     });
 
     final res = await _http.post(
@@ -162,11 +185,15 @@ class VeribenimApiClient {
   Future<void> logConsent(DeviceSession session, QueuedConsent entry) async {
     // Gövde BİR KEZ üretilir ve hem imzalanır hem gönderilir. İkinci bir
     // jsonEncode çağrısı anahtar sırasını değiştirebilir ve imza tutmaz.
+    //
+    // Alanlar `ConsentController::log` doğrulamasıyla birebir. `platform`
+    // GÖNDERİLMEZ: sunucu damgayı imzalı cihaz oturumundan okur.
+    // `user_agent` şart: sunucu boş değeri bot sayar (BotDetector: empty_ua).
     final body = jsonEncode({
       'action': entry.action.key,
       'consents': entry.preferences.toPayload(),
       'session_id': entry.sessionId,
-      'platform': 'mobile',
+      'user_agent': config.resolvedUserAgent,
     });
 
     final res = await _http.post(
@@ -179,7 +206,9 @@ class VeribenimApiClient {
       body: body,
     );
 
-    if (res.statusCode != 200) {
+    // Sınıflandırma çağıranda (`Veribenim.flush`): 403/404 yeniden el
+    // sıkışma, 400/422 kalıcı ret, geri kalanı yeniden denenir.
+    if (res.statusCode < 200 || res.statusCode >= 300) {
       throw VeribenimException('Rıza kaydedilemedi', res.statusCode);
     }
   }
